@@ -12,7 +12,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.music.spotui"
+        applicationId = "com.pacuka.spotnee"
         minSdk = 26
         targetSdk = 34
         versionCode = 14
