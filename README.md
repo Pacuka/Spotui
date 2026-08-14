@@ -27,8 +27,6 @@ on the work of several open-source projects:
 - [SpotiFLAC](https://github.com/spotbye/SpotiFLAC) — lossless (FLAC) track resolving
 - [SimpMusic](https://github.com/maxrave-dev/SimpMusic) — crossfade / DJ-style audio filter processing
 
-Speaker icon by [weareheroes](https://www.svgrepo.com/author/weareheroes/) (CC Attribution), via [SVG Repo](https://www.svgrepo.com/svg/509700/speaker1).
-
 ## License
 
 GPL-3.0, same as upstream Spotui. Source code stays open — see [LICENSE](LICENSE).
