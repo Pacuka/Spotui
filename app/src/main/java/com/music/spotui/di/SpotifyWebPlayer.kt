@@ -144,21 +144,22 @@ object SpotifyWebPlayer {
                         if (connectBridgeEnabled) {
                             if (activeNow && trackId.isNotBlank()) {
                                 wasConnectActive = true
-                                if (trackId != lastConnectTrack || playingNow != lastConnectPlaying) {
-                                    if (System.currentTimeMillis() < remoteSuppressUntil) return@evaluateJavascript
+                                val changed = trackId != lastConnectTrack || playingNow != lastConnectPlaying
+                                if (changed) {
+                                    val suppressed = System.currentTimeMillis() < remoteSuppressUntil
                                     lastConnectTrack = trackId
                                     lastConnectPlaying = playingNow
-                                    val meta = ConnectTrackMeta(
-                                        title = j.optString("title", "").take(128),
-                                        artist = j.optString("artist", "").take(128),
-                                        cover = j.optString("cover", ""),
-                                        durationMs = (durSec * 1000).toLong().coerceAtLeast(0L),
-                                    )
-                                    Log.d(TAG, "connect remote: track=$trackId playing=$playingNow pos=${positionMs}ms title=${meta.title}")
-                                    onConnectState?.invoke(trackId, playingNow, positionMs, meta)
-                                } else if (trackId == lastConnectTrack &&
-                                    System.currentTimeMillis() >= remoteSuppressUntil
-                                ) {
+                                    if (!suppressed) {
+                                        val meta = ConnectTrackMeta(
+                                            title = j.optString("title", "").take(128),
+                                            artist = j.optString("artist", "").take(128),
+                                            cover = j.optString("cover", ""),
+                                            durationMs = (durSec * 1000).toLong().coerceAtLeast(0L),
+                                        )
+                                        Log.d(TAG, "connect remote: track=$trackId playing=$playingNow pos=${positionMs}ms title=${meta.title}")
+                                        onConnectState?.invoke(trackId, playingNow, positionMs, meta)
+                                    }
+                                } else if (System.currentTimeMillis() >= remoteSuppressUntil) {
                                     onConnectPosition?.invoke(trackId, positionMs)
                                 }
                             } else if (wasConnectActive) {
