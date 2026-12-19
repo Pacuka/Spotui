@@ -63,6 +63,8 @@ import com.music.spotui.data.preferences.setVideoFallbackEnabled
 import com.music.spotui.data.preferences.setWifiQuality
 import com.music.spotui.data.preferences.MusicSource
 import com.music.spotui.data.preferences.getPrimaryMusicSource
+import com.music.spotui.data.preferences.isConnectDeviceEnabled
+import com.music.spotui.data.preferences.setConnectDeviceEnabled
 import com.music.spotui.data.preferences.isYoutubeLoggedIn
 import com.music.spotui.data.preferences.setPrimaryMusicSource
 import com.music.spotui.ui.theme.AppBackground
@@ -92,6 +94,7 @@ fun SettingsScreen(navController: NavController) {
     val deezerConnected = com.music.spotui.data.preferences.getDeezerArl(context) != null
     val deezerTier = com.music.spotui.data.preferences.getDeezerTier(context)
     val youtubeConnected = isYoutubeLoggedIn(context)
+    var connectDevice by remember { mutableStateOf(isConnectDeviceEnabled(context)) }
     var primarySource by remember {
         mutableStateOf(getPrimaryMusicSource(context) ?: MusicSource.YOUTUBE_MUSIC)
     }
@@ -293,6 +296,14 @@ fun SettingsScreen(navController: NavController) {
                     navController.navigate(com.music.spotui.ui.navigation.Routes.DeezerLogin.route)
                 }
             }
+            SourceSettingRow(
+                title = "Audius",
+                subtitle = "Free and open catalog — no login needed. Good fallback source.",
+                selected = primarySource == MusicSource.AUDIUS,
+            ) {
+                primarySource = MusicSource.AUDIUS
+                setPrimaryMusicSource(context, primarySource)
+            }
             Text(
                 text = if (youtubeConnected) "Reconnect YouTube Music" else "Log in to YouTube Music",
                 color = AppPalette,
@@ -430,6 +441,18 @@ fun SettingsScreen(navController: NavController) {
             }
 
             Spacer(Modifier.height(12.dp))
+            SectionTitle("Spotify Connect")
+            SettingsSwitchRow(
+                title = "Show as a Spotify device",
+                subtitle = "Pick this phone as the playback device in Spotify on your PC or TV. Audio still comes from Spotui's own sources — no ads.",
+                checked = connectDevice,
+            ) {
+                connectDevice = it
+                setConnectDeviceEnabled(context, it)
+                com.music.spotui.di.SpotifyWebPlayer.connectBridgeEnabled = it
+            }
+
+            Spacer(Modifier.height(12.dp))
             SectionTitle("Account")
             Text(
                 text = "Log out",
@@ -442,6 +465,7 @@ fun SettingsScreen(navController: NavController) {
                     .clickable {
                         com.music.spotui.data.api.SpotifySession.setSpDc(context, "")
                         com.music.spotui.data.api.Api.HomeCache.clear()
+                        com.music.spotui.data.recommendation.AutoplayRadio.clear()
                         navController.navigate(com.music.spotui.ui.navigation.Routes.Login.route) {
                             popUpTo(0) { inclusive = true }
                         }

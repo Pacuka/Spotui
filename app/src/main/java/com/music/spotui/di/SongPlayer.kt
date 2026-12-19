@@ -314,6 +314,9 @@ object SongPlayer {
             restoreQuery = null
             player!!.playWhenReady = true
         }
+        // Keep the Spotify Connect "device" (hidden web player) on the same track so
+        // other Spotify apps show what this phone plays and can take over later.
+        mirrorConnect(playing = true)
         startPositionWatch()
         // A replay (stream cached, so no quick start) upgrades too; quick start calls it itself.
         if (lookahead) upgradeToFlac(song, appContext)
@@ -333,6 +336,9 @@ object SongPlayer {
     // starts on the usual source (Deezer / YouTube) and switches over when the FLAC is ready.
     private fun wantsQuickStart(song: String, ctx: Context): Boolean =
         losslessStreaming && losslessOn(ctx) &&
+            // Audius is chosen as a source: start on it directly, no quick-start.
+            com.music.spotui.data.preferences.getPrimaryMusicSource(ctx) !=
+            com.music.spotui.data.preferences.MusicSource.AUDIUS &&
             com.music.spotui.data.preferences.currentStreamingQuality(ctx).lossless &&
             !song.startsWith("content://") && !song.startsWith("file://") &&
             !streamCache.containsKey(song) &&
@@ -788,7 +794,9 @@ object SongPlayer {
             val selectedSource = com.music.spotui.data.preferences.getPrimaryMusicSource(appContext)
             val sourceStillSelected = when (cachedSource) {
                 "Deezer" -> selectedSource == com.music.spotui.data.preferences.MusicSource.DEEZER
-                "YouTube" -> selectedSource != com.music.spotui.data.preferences.MusicSource.DEEZER
+                "Audius" -> selectedSource == com.music.spotui.data.preferences.MusicSource.AUDIUS
+                "YouTube" -> selectedSource != com.music.spotui.data.preferences.MusicSource.DEEZER &&
+                    selectedSource != com.music.spotui.data.preferences.MusicSource.AUDIUS
                 else -> true // local, downloaded, alternative and lossless sources are independent
             }
             if (!sourceStillSelected) {
@@ -841,6 +849,30 @@ object SongPlayer {
             }
         }
 
+        // Audius (free, open catalog, no login): the selected source, or a fallback
+        // when YouTube has nothing. Strict title/artist/duration match — never a wrong song.
+        val selectedPrimary = com.music.spotui.data.preferences.getPrimaryMusicSource(appContext)
+        suspend fun tryAudius(): String? {
+            val info = losslessTrackInfo(song)
+            if (info.title.isBlank() || info.artist.isBlank()) return null
+            val r = com.music.spotui.audius.AudiusSource.resolve(
+                title = info.title,
+                artist = info.artist,
+                durationSec = info.durationSec,
+                searchQuery = searchTextForPlayback(song),
+            )
+            val hit = r as? com.music.spotui.audius.AudiusSource.Result.Success ?: return null
+            Log.d(TAG, "audius ${hit.qualityLabel} for: $song")
+            if (forPlayback) { currentSource = "Audius"; currentQuality = hit.qualityLabel }
+            streamCache[song] = hit.url
+            sourceCache[song] = "Audius"
+            qualityCache[song] = hit.qualityLabel
+            return hit.url
+        }
+        if (selectedPrimary == com.music.spotui.data.preferences.MusicSource.AUDIUS) {
+            tryAudius()?.let { return it }
+        }
+
         fun useHeldDeezer(r: com.music.spotui.deezer.DeezerSource.Result.Success): String {
             Log.d(TAG, "using Deezer MP3 fallback for: $song")
             if (forPlayback) { currentSource = "Deezer"; currentQuality = r.qualityLabel }
@@ -862,7 +894,13 @@ object SongPlayer {
             currentQuality = ""
         }
         val playback = resolveYtPlayback(song, quality.audioQuality, appContext)
-            ?: return heldDeezer?.let(::useHeldDeezer)
+            ?: run {
+                // YouTube came up empty: last-resort Audius (if not already tried).
+                if (selectedPrimary != com.music.spotui.data.preferences.MusicSource.AUDIUS) {
+                    tryAudius()?.let { return it }
+                }
+                return heldDeezer?.let(::useHeldDeezer)
+            }
         val ytQuality = ytQualityLabel(playback)
         if (forPlayback) currentQuality = ytQuality
         streamCache[song] = playback.streamUrl
@@ -1604,6 +1642,7 @@ object SongPlayer {
             if (q != null && ctx != null) { playSong(q, ctx); return }
         }
         player?.play()
+        mirrorConnect(playing = true)
     }
 
     fun pause() {
@@ -1617,17 +1656,33 @@ object SongPlayer {
                 if (pos > 0) com.music.spotui.data.preferences.saveLastPosition(ctx, pos)
             }
         }
+        mirrorConnect(playing = false)
     }
 
     fun stop() {
         cancelCrossfade()
         player?.stop()
+        mirrorConnect(playing = false)
     }
 
     fun seekTo(position: Long) {
         cancelCrossfade()
         if (webPlaybackActive()) { SpotifyWebPlayer.seekTo(position); return }
         player?.seekTo(position)
+        if (SpotifyWebPlayer.connectBridgeEnabled) runCatching { SpotifyWebPlayer.seekTo(position) }
+    }
+
+    /** The Spotify id of the track currently requested (null for local/unknown). */
+    private fun currentSpotifyId(): String? {
+        val q = currentRequest
+        return trackIdRegistry[q] ?: spotifyTrackIdForPlayback(q)
+    }
+
+    /** Sync play/pause with the hidden Spotify web player used as a Connect device. */
+    private fun mirrorConnect(playing: Boolean) {
+        if (webPlaybackActive() || !SpotifyWebPlayer.connectBridgeEnabled) return
+        val id = currentSpotifyId()?.takeIf { it.isNotBlank() } ?: return
+        runCatching { SpotifyWebPlayer.mirrorNative(id, playing) }
     }
 
     fun release() {

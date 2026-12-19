@@ -44,4 +44,6 @@ class AppRepository @Inject constructor(private val api : Api) {
     suspend fun provideAccount() = api.getAccount()
 
     suspend fun provideCanvasUrl(trackId: String) = api.getCanvasUrl(trackId)
+
+    suspend fun songForSpotifyId(trackId: String) = api.songForSpotifyId(trackId)
 }

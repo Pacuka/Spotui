@@ -31,6 +31,7 @@ private const val KEY_WEB_PLAYBACK = "web_playback_enabled"
 private const val KEY_VIDEO_FALLBACK = "video_fallback_enabled"
 private const val KEY_LIBRARY_GRID = "library_grid_view"
 private const val KEY_LYRIC_TRANSLATE_LANG = "lyric_translate_lang"
+private const val KEY_CONNECT_DEVICE = "spotify_connect_device"
 
 /** Off (0s) … 12s. 0 disables crossfade. */
 const val CROSSFADE_MIN_MS = 0
@@ -45,10 +46,12 @@ private fun readQ(c: Context, key: String, def: StreamQuality): StreamQuality =
 private fun writeQ(c: Context, key: String, q: StreamQuality) =
     prefs(c).edit().putString(key, q.name).apply()
 
-fun getWifiQuality(c: Context): StreamQuality = readQ(c, KEY_WIFI_Q, StreamQuality.HIGH)
+fun getWifiQuality(c: Context): StreamQuality = readQ(c, KEY_WIFI_Q, StreamQuality.LOSSLESS)
 fun setWifiQuality(c: Context, q: StreamQuality) = writeQ(c, KEY_WIFI_Q, q)
 
-fun getCellularQuality(c: Context): StreamQuality = readQ(c, KEY_CELL_Q, StreamQuality.NORMAL)
+// Default to lossless on mobile data too: YouTube's own ceiling is ~155 kbps Opus,
+// so "High" already sounds like a low-bitrate stream and is what users complained about.
+fun getCellularQuality(c: Context): StreamQuality = readQ(c, KEY_CELL_Q, StreamQuality.LOSSLESS)
 fun setCellularQuality(c: Context, q: StreamQuality) = writeQ(c, KEY_CELL_Q, q)
 
 fun getDownloadQuality(c: Context): StreamQuality = readQ(c, KEY_DL_Q, StreamQuality.LOSSLESS)
@@ -118,6 +121,15 @@ fun setWebPlaybackEnabled(c: Context, v: Boolean) = prefs(c).edit().putBoolean(K
 fun isVideoFallbackEnabled(c: Context): Boolean = prefs(c).getBoolean(KEY_VIDEO_FALLBACK, true)
 fun setVideoFallbackEnabled(c: Context, v: Boolean) =
     prefs(c).edit().putBoolean(KEY_VIDEO_FALLBACK, v).apply()
+
+/**
+ * Expose the hidden Spotify web player's Connect device so the phone shows up as a
+ * playback device in Spotify on other devices (PC/TV), and mirror what is selected
+ * there into the native player. Default ON.
+ */
+fun isConnectDeviceEnabled(c: Context): Boolean = prefs(c).getBoolean(KEY_CONNECT_DEVICE, true)
+fun setConnectDeviceEnabled(c: Context, v: Boolean) =
+    prefs(c).edit().putBoolean(KEY_CONNECT_DEVICE, v).apply()
 
 /** Lyric translation target (e.g. en, ja). Empty = device language. */
 fun getLyricTranslateLang(c: Context): String =

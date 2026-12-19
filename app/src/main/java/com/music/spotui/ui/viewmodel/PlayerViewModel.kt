@@ -106,20 +106,23 @@ class PlayerViewModel @Inject constructor(private val currentSongState: CurrentS
 
     private fun maybeExtendRadio(queueSongs: List<SongsModel>, cur: Int) {
         if (!autoplayRadioEnabled || radioLoading) return
-        // Only start fetching when we're within one track of the end.
-        if (cur < queueSongs.size - 2) return
+        // Keep a comfortable buffer: top up when fewer than 3 tracks remain.
+        if (cur < queueSongs.size - 3) return
+        val currentId = queueSongs.getOrNull(cur)?.spotifyTrackId?.ifBlank { null }
         val seeds = queueSongs.takeLast(5)
             .mapNotNull { it.spotifyTrackId.ifBlank { null } }
-            .distinct()
+            .filter { it != currentId }
+            .distinct() + listOfNotNull(currentId)
         if (seeds.isEmpty()) return
         radioLoading = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val recs = repository.provideRecommendations(seeds)
                 val existing = currentSongState.queue.value
-                val existingIds = existing.map { it.id }.toSet()
-                val fresh = recs.filter { it.id !in existingIds }
-                if (fresh.isNotEmpty()) currentSongState.updateQueue(existing + fresh)
+                // Never re-add queued or already-played tracks; try older seeds if the
+                // newest only yields duplicates, so music always keeps finding new songs.
+                val fresh = com.music.spotui.data.recommendation.AutoplayRadio
+                    .fetchFresh(repository, seeds, existing, want = 20)
+                if (fresh.isNotEmpty()) currentSongState.updateQueue(currentSongState.queue.value + fresh)
             } finally {
                 radioLoading = false
             }
@@ -205,28 +208,53 @@ class PlayerViewModel @Inject constructor(private val currentSongState: CurrentS
         awaitingRadioContinue = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                repeat(40) {
+                fun nextFromRadio(): SongsModel? {
                     val q = currentSongState.queue.value
-                    if (q.size > queueSongs.size) {
-                        val next = q[queueSongs.size]
-                        withContext(Dispatchers.Main) {
-                            updateSongState(next.coverUri, next.title, next.singer, true, next.id, queueSongs.size, next.album)
-                            SongPlayer.playSong(next.url, context)
-                        }
-                        return@launch
-                    }
-                    delay(250L)
+                    return if (q.size > queueSongs.size) q[queueSongs.size] else null
                 }
-                // Radio never arrived — stop cleanly instead of looping the same
-                // track again (issue 1: song replayed itself when repeat was off).
-                withContext(Dispatchers.Main) {
-                    SongPlayer.stop()
-                    currentSongState.updatePlayingState(false)
+                var next = waitForRadio(queueSongs, 10_000)
+                if (next == null) {
+                    // One more try with the newest tracks as seeds before giving up.
+                    val seeds = queueSongs.takeLast(5)
+                        .mapNotNull { it.spotifyTrackId.ifBlank { null } }
+                        .distinct()
+                    val fresh = com.music.spotui.data.recommendation.AutoplayRadio
+                        .fetchFresh(repository, seeds, currentSongState.queue.value, want = 20)
+                    if (fresh.isNotEmpty()) {
+                        currentSongState.updateQueue(currentSongState.queue.value + fresh)
+                        next = nextFromRadio()
+                    }
+                }
+                if (next != null) {
+                    val idx = currentSongState.queue.value.indexOfFirst { it.id == next.id }
+                        .coerceAtLeast(0)
+                    withContext(Dispatchers.Main) {
+                        updateSongState(next.coverUri, next.title, next.singer, true, next.id, idx, next.album)
+                        SongPlayer.playSong(next.url, context)
+                    }
+                } else {
+                    // Radio never arrived — stop cleanly instead of looping the same
+                    // track again (issue 1: song replayed itself when repeat was off).
+                    withContext(Dispatchers.Main) {
+                        SongPlayer.stop()
+                        currentSongState.updatePlayingState(false)
+                    }
                 }
             } finally {
                 awaitingRadioContinue = false
             }
         }
+    }
+
+    /** Waits up to [timeoutMs] for the autoplay radio to append a track past the queue. */
+    private suspend fun waitForRadio(queueSongs: List<SongsModel>, timeoutMs: Long): SongsModel? {
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            val q = currentSongState.queue.value
+            if (q.size > queueSongs.size) return q[queueSongs.size]
+            delay(250L)
+        }
+        return null
     }
 
     /**

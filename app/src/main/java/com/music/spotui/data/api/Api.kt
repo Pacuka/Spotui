@@ -106,6 +106,13 @@ class Api @Inject constructor(
         id = id,
     )
 
+    /** One Spotify track by id as a playable song (used by the Spotify Connect bridge). */
+    suspend fun songForSpotifyId(trackId: String): SongsModel? {
+        if (trackId.isBlank()) return null
+        if (!SpotifyTokenProvider.ensureToken(context)) return null
+        return runCatching { Spotify.track(trackId).getOrNull()?.toSongModel() }.getOrNull()
+    }
+
     suspend fun getAlbums(): Flow<Response<List<AlbumsModel>>> = flow {
         HomeCache.albums?.let { emit(Response.Success(it)) } ?: emit(Response.Loading())
         if (!SpotifyTokenProvider.ensureToken(context)) {

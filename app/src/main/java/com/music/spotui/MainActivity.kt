@@ -70,6 +70,8 @@ class MainActivity : ComponentActivity() {
         // setContent so the Compose content view doesn't replace/orphan it (an
         // orphaned WebView gets a 0×0 viewport and Spotify won't render/navigate).
         if (com.music.spotui.data.api.SpotifySession.spDc(this).isNotBlank()) {
+            com.music.spotui.di.SpotifyWebPlayer.connectBridgeEnabled =
+                com.music.spotui.data.preferences.isConnectDeviceEnabled(this)
             com.music.spotui.di.SpotifyWebPlayer.attach(this)
         }
     }

@@ -150,6 +150,12 @@ class CurrentSongState @Inject constructor() {
         _playingState.value = playingState
         _songIndex.value = songIndex
         _songId.value = songId
+        // Remember started tracks so autoplay radio never appends them again.
+        if (playingState) {
+            _queue.value.firstOrNull { it.id == songId }?.spotifyTrackId?.let {
+                com.music.spotui.data.recommendation.AutoplayRadio.markStarted(it)
+            }
+        }
         // Feed the system media notification (MediaSession) with the current track.
         SongPlayer.setNowPlayingMeta(title, singer, coverUri)
         // Persist the current track so a fresh launch can restore the session.

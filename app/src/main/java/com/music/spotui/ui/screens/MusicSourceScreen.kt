@@ -70,6 +70,15 @@ fun MusicSourceScreen(navController: NavController) {
             ) {
                 navController.navigate("${Routes.DeezerLogin.route}?next=home")
             }
+            Spacer(Modifier.height(14.dp))
+            SourceCard(
+                title = "Audius",
+                subtitle = "Free and open catalog, no login needed. Good fallback source.",
+                color = Color(0xFFCC0FE0),
+            ) {
+                setPrimaryMusicSource(context, MusicSource.AUDIUS)
+                finishOnboarding(navController, Routes.MusicSource.route)
+            }
         }
     }
 }

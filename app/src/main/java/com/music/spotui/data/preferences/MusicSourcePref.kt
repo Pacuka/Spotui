@@ -6,6 +6,7 @@ import android.content.Context
 enum class MusicSource(val label: String) {
     YOUTUBE_MUSIC("YouTube Music"),
     DEEZER("Deezer"),
+    AUDIUS("Audius"),
 }
 
 private const val PREF = "music_source"

@@ -61,6 +61,52 @@ object SpotifyWebPlayer {
     // Connect device — a prerequisite for the command API to actually start audio.
     @Volatile private var activated = false
 
+    // ── Spotify Connect bridge ──
+    // The hidden web player's Connect device lets the user pick this phone as the
+    // playback device in Spotify on other devices (PC, TV…). Audio is NEVER taken
+    // from the WebView: its sound is muted, and whatever track Spotify tells it to
+    // play is mirrored into our native engine (YouTube/Deezer/FLAC/Audius) — so no
+    // ads, no DRM trouble. Enabled from Settings (default on).
+    @Volatile var connectBridgeEnabled = false
+    /** Track info read from the web player's now-playing bar, so playback can start
+     *  without a Spotify REST lookup (which is rate limited on busy sessions). */
+    data class ConnectTrackMeta(
+        val title: String,
+        val artist: String,
+        val cover: String,
+        val durationMs: Long,
+    )
+    /** Called (main thread) when this phone (the web player device) is the active Connect device. */
+    @Volatile var onConnectState: ((trackId: String, playing: Boolean, positionMs: Long, meta: ConnectTrackMeta?) -> Unit)? = null
+    /** Called when another device takes the active Connect session away from this phone. */
+    @Volatile var onConnectInactive: (() -> Unit)? = null
+    @Volatile private var lastConnectTrack = ""
+    @Volatile private var lastConnectPlaying = false
+    @Volatile private var lastMirroredTrack = ""
+    @Volatile private var lastMirroredPlaying = false
+    @Volatile private var wasConnectActive = false
+    // After we drive play/pause in the web player, its UI/Connect state can lag a
+    // moment before reporting the change; ignore that echo.
+    @Volatile private var remoteSuppressUntil = 0L
+
+    /**
+     * Native playback changed. Only sync play/pause when the track is already the
+     * one playing on the Active Connect device (the WebView). We never push a
+     * phone-local track into the Connect session: that hijacked the user's PC
+     * playback and caused the web player to report a different song.
+     */
+    fun mirrorNative(trackId: String, playing: Boolean) {
+        if (!connectBridgeEnabled) return
+        if (webView == null || !pageReady) return
+        lastMirroredTrack = trackId
+        lastMirroredPlaying = playing
+        if (!wasConnectActive || lastConnectTrack != trackId) return
+        if (lastConnectPlaying == playing) return
+        lastConnectPlaying = playing
+        remoteSuppressUntil = System.currentTimeMillis() + 1_500L
+        if (playing) resume() else pause()
+    }
+
     /** Invoked (on the main thread) after each progress poll so the media
      *  notification's SimpleBasePlayer can refresh its state. */
     @Volatile var onStateChanged: (() -> Unit)? = null
@@ -70,15 +116,49 @@ object SpotifyWebPlayer {
         override fun run() {
             val wv = webView
             if (wv != null) {
-                wv.evaluateJavascript(progressJs()) { r ->
-                    // r is "pos|dur|playing" in seconds (or -1 fields when unknown).
-                    val s = r?.trim('"') ?: ""
-                    val parts = s.split("|")
-                    if (parts.size == 3) {
-                        parts[0].toDoubleOrNull()?.let { if (it >= 0) positionMs = (it * 1000).toLong() }
-                        parts[1].toDoubleOrNull()?.let { if (it >= 0) durationMs = (it * 1000).toLong() }
-                        isPlaying = parts[2] == "1"
+                wv.evaluateJavascript(progressJs(connectBridgeEnabled)) { r ->
+                    // evaluateJavascript wraps a returned string in a JSON string literal;
+                    // unwrap it, then parse the JSON payload our script returns.
+                    val raw = runCatching {
+                        org.json.JSONTokener(r ?: "").nextValue() as? String
+                    }.getOrNull() ?: r?.trim('"') ?: ""
+                    val j = runCatching { org.json.JSONObject(raw) }.getOrNull()
+                    if (j != null) {
+                        val posSec = j.optDouble("pos", -1.0)
+                        val durSec = j.optDouble("dur", -1.0)
+                        if (posSec >= 0) positionMs = (posSec * 1000).toLong()
+                        if (durSec >= 0) durationMs = (durSec * 1000).toLong()
+                        val playingNow = j.optBoolean("playing", false)
+                        isPlaying = playingNow
                         onStateChanged?.invoke()
+                        val trackId = j.optString("trackId", "").takeIf { it.length == 22 } ?: ""
+                        val activeNow = j.optBoolean("active", false)
+                        if (connectBridgeEnabled) {
+                            if (activeNow && trackId.isNotBlank()) {
+                                wasConnectActive = true
+                                if (trackId != lastConnectTrack || playingNow != lastConnectPlaying) {
+                                    if (System.currentTimeMillis() < remoteSuppressUntil) return@evaluateJavascript
+                                    lastConnectTrack = trackId
+                                    lastConnectPlaying = playingNow
+                                    val meta = ConnectTrackMeta(
+                                        title = j.optString("title", "").take(128),
+                                        artist = j.optString("artist", "").take(128),
+                                        cover = j.optString("cover", ""),
+                                        durationMs = (durSec * 1000).toLong().coerceAtLeast(0L),
+                                    )
+                                    Log.d(TAG, "connect remote: track=$trackId playing=$playingNow pos=${positionMs}ms title=${meta.title}")
+                                    onConnectState?.invoke(trackId, playingNow, positionMs, meta)
+                                }
+                            } else if (wasConnectActive) {
+                                wasConnectActive = false
+                                lastConnectTrack = ""
+                                lastConnectPlaying = false
+                                Log.d(TAG, "connect inactive: another device took over")
+                                onConnectInactive?.invoke()
+                            }
+                        } else {
+                            wasConnectActive = false
+                        }
                     }
                 }
             }
@@ -243,6 +323,11 @@ object SpotifyWebPlayer {
         }
         commandReady = false
         activated = false
+        lastConnectTrack = ""
+        lastConnectPlaying = false
+        lastMirroredTrack = ""
+        lastMirroredPlaying = false
+        wasConnectActive = false
         wv.post { wv.loadUrl("https://open.spotify.com/") }
         Log.d(TAG, "refreshLogin: reloaded player with logged-in session")
     }
@@ -327,6 +412,11 @@ object SpotifyWebPlayer {
         canPlay = false
         commandReady = false
         activated = false
+        lastConnectTrack = ""
+        lastConnectPlaying = false
+        lastMirroredTrack = ""
+        lastMirroredPlaying = false
+        wasConnectActive = false
     }
 
     fun release() = detach()
@@ -343,6 +433,19 @@ object SpotifyWebPlayer {
     private val VISIBILITY_SPOOF_JS = """
         (function(){
           try {
+            // The WebView is only a Connect remote control: never let its audio be
+            // audible (it would double-play or play a free-tier ad). Mute every
+            // media element as soon as it starts, whatever sets the volume.
+            if (!window.__spotuiMuted) {
+              window.__spotuiMuted = true;
+              try {
+                var op = HTMLMediaElement.prototype.play;
+                HTMLMediaElement.prototype.play = function(){
+                  try { this.muted = true; } catch(e){}
+                  return op.apply(this, arguments);
+                };
+              } catch(e){}
+            }
             var vis = function(){ return 'visible'; };
             var no  = function(){ return false; };
             Object.defineProperty(document,'visibilityState',{configurable:true,get:vis});
@@ -371,14 +474,32 @@ object SpotifyWebPlayer {
           window.__featVer = 'web-player_' + Date.now();
           var oriFetch = window.fetch.bind(window);
           window.__oriFetch = oriFetch;
-          // PURELY OBSERVATIONAL: read the player's own requests to capture its
-          // device id, tokens and region-correct spclient origin. Never alters a
-          // request and never reloads — the old reload-on-404 destabilised the
-          // half-initialised player and caused the "Oops" loop.
-          window.fetch = function(){
+          function handleCluster(c){
             try {
-              var url = arguments[0], opts = arguments[1] || {};
-              var us = (typeof url === 'string') ? url : (url && url.url) || '';
+              if (c && c.active_device_id) { window.__cluster = c; window.__clusterTs = Date.now(); }
+            } catch(e){}
+          }
+          window.__spotuiRefreshCluster = function(){
+            try {
+              if (!window.__auth) return;
+              var now = Date.now();
+              if (now - (window.__clusterFetchAt || 0) < 2000) return;
+              window.__clusterFetchAt = now;
+              var base = window.__spBase || 'https://gew1-spclient.spotify.com';
+              oriFetch(base + '/connect-state/v1/cluster', {
+                headers: { 'Authorization': window.__auth, 'Client-Token': window.__cliToken || '' }
+              }).then(function(r){ return r.json(); }).then(handleCluster).catch(function(){});
+            } catch(e){}
+          };
+          // PURELY OBSERVATIONAL: read the player's own requests to capture its
+          // device id, tokens, region-correct spclient origin and Connect state.
+          // Never alters a request and never reloads.
+          window.fetch = function(){
+            var us = '';
+            var opts = arguments[1] || {};
+            try {
+              var url = arguments[0];
+              us = (typeof url === 'string') ? url : (url && url.url) || '';
               var hs = opts.headers || {};
               function hv(n){ try { return hs.get ? hs.get(n) : (hs[n] || hs[n.toLowerCase()]); } catch(e){ return null; } }
               var m = us.match(/https?:\/\/([a-z0-9-]*spclient[a-z0-9.\-]*)/i);
@@ -393,7 +514,32 @@ object SpotifyWebPlayer {
                 try { SpotuiBridge.onCommandReady(); } catch(e){}
               }
             } catch(e){}
-            return oriFetch.apply(this, arguments);
+            var ret = oriFetch.apply(this, arguments);
+            try {
+              if (us.indexOf('/connect-state/v1/cluster') > -1) {
+                ret.then(function(resp){
+                  try { resp.clone().json().then(handleCluster).catch(function(){}); } catch(e){}
+                });
+              } else if (us.indexOf('/connect-state/v1/devices/') > -1 && ((opts.method || 'GET').toUpperCase() === 'PUT')) {
+                ret.then(function(resp){
+                  try {
+                    resp.clone().text().then(function(txt){
+                      try {
+                        var json = txt;
+                        if (txt && txt.charAt(0) !== '{') {
+                          var bin = atob(txt);
+                          var bytes = new Uint8Array(bin.length);
+                          for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                          json = new TextDecoder('utf-8').decode(bytes);
+                        }
+                        handleCluster(JSON.parse(json));
+                      } catch(e){}
+                    }).catch(function(){});
+                  } catch(e){}
+                });
+              }
+            } catch(e){}
+            return ret;
           };
           // Only ever called AFTER the token+device are captured (native waits for
           // onCommandReady), so we never poke a half-initialised player.
@@ -531,20 +677,169 @@ object SpotifyWebPlayer {
         return null
     }
 
-    // Read the now-playing bar's position/duration text ("M:SS") + play state.
-    // Returns "posSec|durSec|playing" (fields -1 / 0 when unknown).
-    private fun progressJs() =
+    // Read the now-playing bar's position/duration/play state + current track id.
+    // Also keeps every media element muted (Connect bridge: no Spotify audio/ads).
+    // Returns "posSec|durSec|playing|trackId|active" (fields -1 / 0 / '' when unknown).
+    private fun progressJs(bridge: Boolean) =
         """
         (function(){
+          try {
+            var ms=document.querySelectorAll('audio,video');
+            for(var i=0;i<ms.length;i++){ try { ms[i].muted=true; ms[i].volume=0; } catch(e2){} }
+          } catch(e){}
           function t2s(t){ if(!t) return -1; var p=t.trim().split(':');
             if(!p.length) return -1; var s=0;
             for(var i=0;i<p.length;i++){ var n=parseInt(p[i],10); if(isNaN(n)) return -1; s=s*60+n; }
             return s; }
-          var pe=document.querySelector('[data-testid="playback-position"]');
-          var de=document.querySelector('[data-testid="playback-duration"]');
-          var pp=document.querySelector('[data-testid="control-button-playpause"]');
-          var playing=(pp&&(pp.getAttribute('aria-label')||'').toLowerCase().indexOf('pause')>-1)?'1':'0';
-          return t2s(pe&&pe.textContent)+'|'+t2s(de&&de.textContent)+'|'+playing;
+          var bridge = ${bridge};
+          var active = '0', ctrack = '', cplaying = false, cpos = -1, cdur = -1;
+          try {
+            if (bridge && window.__spotuiRefreshCluster) window.__spotuiRefreshCluster();
+            var c = bridge ? window.__cluster : null;
+            if (c && window.__devId && c.active_device_id === window.__devId) {
+              active = '1';
+              var ps = c.player_state || {};
+              var uri = (ps.track && ps.track.uri) || '';
+              var mm = uri.match(/^spotify:track:([A-Za-z0-9]{22})$/);
+              if (mm) ctrack = mm[1];
+              cplaying = !!ps.is_playing;
+              if (ps.position_as_of_timestamp != null) {
+                var p = parseFloat(ps.position_as_of_timestamp);
+                if (!isNaN(p)) {
+                  var ts = parseFloat(ps.timestamp || 0);
+                  if (cplaying && ts > 0) { var el = Date.now() - ts; if (el > 0 && el < 3600000) p += el; }
+                  cpos = p / 1000;
+                }
+              }
+              if (ps.duration != null) {
+                var du = parseFloat(ps.duration);
+                if (!isNaN(du)) cdur = du / 1000;
+              }
+            }
+          } catch(e){}
+          var scanLeft = 4000;
+          function scanTrack(o, d) {
+            if (!o || d > 4 || scanLeft <= 0) return '';
+            scanLeft--;
+            if (typeof o === 'string') {
+              var m = o.match(/spotify:track:([A-Za-z0-9]{22})/);
+              return m ? m[1] : '';
+            }
+            if (typeof o !== 'object') return '';
+            var i, r;
+            if (Array.isArray(o)) {
+              for (i = 0; i < o.length && i < 20; i++) { r = scanTrack(o[i], d + 1); if (r) return r; }
+              return '';
+            }
+            for (var k in o) {
+              if (k === 'return' || k === 'child' || k === 'sibling' || k === 'stateNode' || k === 'alternate' || k === '_owner' || k === 'ref') continue;
+              try {
+                var v = o[k];
+                if (typeof v === 'string') {
+                  if (v.indexOf('spotify:track:') === 0) return v.slice(14, 36);
+                } else if (v && typeof v === 'object') {
+                  r = scanTrack(v, d + 1);
+                  if (r) return r;
+                }
+              } catch(e) {}
+            }
+            return '';
+          }
+          function fiberTrack() {
+            try {
+              scanLeft = 4000;
+              var roots = [document.querySelector('[data-testid="now-playing-widget-v2"]'),
+                           document.querySelector('[data-testid="now-playing-widget"]'),
+                           document.querySelector('[data-testid="now-playing-bar"]')];
+              for (var ri = 0; ri < roots.length; ri++) {
+                var el = roots[ri];
+                if (!el) continue;
+                var fk = null;
+                for (var kk in el) { if (kk.indexOf('__reactFiber') === 0) { fk = kk; break; } }
+                if (!fk) continue;
+                var f = el[fk], depth = 0;
+                while (f && depth < 45) {
+                  var r = scanTrack(f.memoizedProps, 0);
+                  if (r) return r;
+                  r = scanTrack(f.memoizedState, 0);
+                  if (r) return r;
+                  f = f.return;
+                  depth++;
+                }
+              }
+            } catch(e) {}
+            return '';
+          }
+          function tid() {
+            try {
+              var root = document.querySelector('[data-testid="now-playing-widget-v2"]')
+                      || document.querySelector('[data-testid="now-playing-widget"]');
+              if (root) {
+                var as = root.querySelectorAll('a[href*="/track/"]');
+                for (var i = 0; i < as.length; i++) {
+                  var m = (as[i].getAttribute('href') || '').match(/\/track\/([A-Za-z0-9]{22})/);
+                  if (m) return m[1];
+                }
+              }
+            } catch(e) {}
+            var fr = fiberTrack();
+            if (fr) return fr;
+            try {
+              var as2 = document.querySelectorAll('a[data-testid="context-item-link"],a[data-testid="nowplaying-track-link"]');
+              for (var j = 0; j < as2.length; j++) {
+                var m2 = (as2[j].getAttribute('href') || '').match(/\/track\/([A-Za-z0-9]{22})/);
+                if (m2) return m2[1];
+              }
+            } catch(e) {}
+            return '';
+          }
+          function metaObj() {
+            var out = { title: '', artist: '', cover: '' };
+            var root = document.querySelector('[data-testid="now-playing-widget-v2"]')
+                    || document.querySelector('[data-testid="now-playing-widget"]');
+            if (!root) return out;
+            try {
+              var as = root.querySelectorAll('a[href*="/album/"],a[href*="/track/"]');
+              for (var i = 0; i < as.length; i++) {
+                var t = (as[i].innerText || as[i].textContent || '').trim();
+                if (t) { out.title = t.split('\n')[0].trim(); break; }
+              }
+              var arts = root.querySelectorAll('a[href*="/artist/"]');
+              var names = [];
+              for (var j = 0; j < arts.length; j++) {
+                var n = (arts[j].innerText || arts[j].textContent || '').trim();
+                if (n && names.indexOf(n) < 0) names.push(n);
+              }
+              out.artist = names.join(', ');
+              var img = root.querySelector('img');
+              if (img) out.cover = img.getAttribute('src') || img.src || '';
+            } catch(e){}
+            if (!out.title) {
+              var al = root.getAttribute('aria-label') || '';
+              var mm2 = al.match(/^Now playing: (.*) by (.*)$/);
+              if (mm2) { out.title = mm2[1]; if (!out.artist) out.artist = mm2[2]; }
+            }
+            return out;
+          }
+          var pe = document.querySelector('[data-testid="playback-position"]');
+          var de = document.querySelector('[data-testid="playback-duration"]');
+          var pp = document.querySelector('[data-testid="control-button-playpause"]');
+          var dpos = t2s(pe && pe.textContent);
+          var ddur = t2s(de && de.textContent);
+          var trackId = ctrack || tid();
+          var playing = false;
+          if (active === '1') {
+            playing = cplaying;
+          } else {
+            playing = !!(pp && (pp.getAttribute('aria-label') || '').toLowerCase().indexOf('pause') > -1);
+          }
+          var pos = dpos;
+          if (active === '1' && (pos < 0 || cpos > pos + 4)) pos = cpos;
+          var dur = ddur;
+          if (dur < 0 && cdur > 0) dur = cdur;
+          var mo = metaObj();
+          return JSON.stringify({ pos: pos, dur: dur, playing: playing, trackId: trackId,
+            active: active === '1', title: mo.title, artist: mo.artist, cover: mo.cover });
         })();
         """.trimIndent()
 }

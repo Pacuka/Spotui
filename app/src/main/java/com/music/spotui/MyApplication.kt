@@ -27,6 +27,7 @@ class MyApplication : Application(){
 
     override fun onCreate() {
         super.onCreate()
+        android.webkit.WebView.setWebContentsDebuggingEnabled(true) // TEMP-DEBUG
         instance = this
         if (BuildConfig.DEBUG && Timber.forest().isEmpty()) {
             Timber.plant(Timber.DebugTree())

@@ -97,6 +97,19 @@ class PlaybackService : MediaLibraryService() {
         SongPlayer.onTrackEnded = { onTrackEnded() }
         SongPlayer.onPreloadedTrackStarted = { query -> onPreloadedTrackStarted(query) }
 
+        // Another Spotify app (PC, TV…) picked this phone as its Connect device: play
+        // the selected track with our own source engine (no ads, no DRM) and mirror
+        // play/pause. The hidden web player only acts as the remote control.
+        SpotifyWebPlayer.onConnectState = { trackId, playing, positionMs, meta ->
+            serviceScope.launch { onConnectRemoteState(trackId, playing, positionMs, meta) }
+        }
+
+        // Another device took the Connect session over (e.g. playback moved back to
+        // the PC): stop the phone's audio so it doesn't keep playing in the background.
+        SpotifyWebPlayer.onConnectInactive = {
+            if (SongPlayer.isPlaying()) SongPlayer.pause()
+        }
+
         // As the hidden web player streams, keep the notification in sync and swap
         // the session between the web player (during web playback) and the ExoPlayer.
         SpotifyWebPlayer.onStateChanged = {
@@ -219,17 +232,99 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         serviceScope.launch {
-            val seeds = queue.takeLast(5).mapNotNull { it.spotifyTrackId.ifBlank { null } }.distinct()
-            val known = queue.mapTo(HashSet()) { it.id }
+            val currentId = currentSongState.queue.value
+                .firstOrNull { it.id == currentSongState.songId.value }?.spotifyTrackId?.ifBlank { null }
+            val seeds = queue.takeLast(5).mapNotNull { it.spotifyTrackId.ifBlank { null } }
+                .filter { it != currentId }.distinct() + listOfNotNull(currentId)
             val fresh = withContext(Dispatchers.IO) {
-                runCatching { repository.provideRecommendations(seeds) }.getOrDefault(emptyList())
-            }.filter { it.id !in known }
+                com.music.spotui.data.recommendation.AutoplayRadio
+                    .fetchFresh(repository, seeds, queue, want = 20)
+            }
             if (fresh.isEmpty()) {
                 currentSongState.updatePlayingState(false)
                 return@launch
             }
             currentSongState.updateQueue(currentSongState.queue.value + fresh)
             advance(forward = true)
+        }
+    }
+
+    /** Incremented per remote Connect state so a stale deferred seek is dropped. */
+    private var connectSeq = 0
+
+    /**
+     * The hidden web player is selected as a Spotify Connect device on another
+     * device: whatever was picked there is resolved to Spotify metadata and played
+     * through the app's native engine (YouTube/Deezer/FLAC/Audius).
+     */
+    private suspend fun onConnectRemoteState(
+        webTrackId: String,
+        playing: Boolean,
+        positionMs: Long,
+        meta: SpotifyWebPlayer.ConnectTrackMeta?,
+    ) {
+        if (webTrackId.isBlank()) return
+        val current = currentSongState.queue.value.firstOrNull { it.id == currentSongState.songId.value }
+        val currentId = current?.spotifyTrackId?.ifBlank { null }
+        if (webTrackId != currentId) {
+            // Prefer the metadata read straight from the hidden web player: Spotify's
+            // REST API is often rate-limited (429) during busy sessions, and a failed
+            // lookup left Connect silent.
+            val song = if (meta != null && meta.title.isNotBlank()) {
+                SongsModel(
+                    id = ("track:$webTrackId").hashCode() and 0x7fffffff,
+                    title = meta.title,
+                    album = "",
+                    singer = meta.artist,
+                    coverUri = meta.cover,
+                    url = SongPlayer.buildSpotifyPlayQuery(webTrackId, meta.title, meta.artist),
+                    spotifyTrackId = webTrackId,
+                    durationMs = meta.durationMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                )
+            } else {
+                withContext(Dispatchers.IO) {
+                    runCatching { repository.songForSpotifyId(webTrackId) }.getOrNull()
+                }
+            } ?: return
+            val seq = ++connectSeq
+            currentSongState.updateQueue(listOf(song))
+            currentSongState.updateSongState(
+                song.coverUri, song.title, song.singer, true, song.id, 0, song.album,
+            )
+            SongPlayer.playSong(song.url, applicationContext)
+            applyRemoteStateWhenReady(seq, song.id, positionMs, playing)
+        } else {
+            // Same track: mirror the play/pause state chosen on the other device.
+            if (playing && !SongPlayer.isPlaying()) {
+                if (SongPlayer.isPrepared()) {
+                    SongPlayer.play()
+                } else if (current != null) {
+                    val seq = ++connectSeq
+                    SongPlayer.playSong(current.url, applicationContext)
+                    applyRemoteStateWhenReady(seq, current.id, positionMs, true)
+                }
+            } else if (!playing && SongPlayer.isPlaying()) {
+                SongPlayer.pause()
+            }
+        }
+    }
+
+    /**
+     * Once the freshly requested stream is prepared, continue from the other device's
+     * position and apply its play/pause state. Bails out if a newer remote state or
+     * the user superseded this one.
+     */
+    private fun applyRemoteStateWhenReady(seq: Int, songId: Int, positionMs: Long, playing: Boolean) {
+        serviceScope.launch {
+            for (i in 0 until 60) {
+                kotlinx.coroutines.delay(250)
+                if (seq != connectSeq || currentSongState.songId.value != songId) return@launch
+                if (SongPlayer.isPrepared()) {
+                    if (positionMs > 2_000L) runCatching { SongPlayer.seekTo(positionMs) }
+                    if (!playing && SongPlayer.isPlaying()) SongPlayer.pause()
+                    return@launch
+                }
+            }
         }
     }
 
@@ -426,6 +521,8 @@ class PlaybackService : MediaLibraryService() {
         SongPlayer.onTrackEnded = null
         SongPlayer.onPreloadedTrackStarted = null
         SpotifyWebPlayer.onStateChanged = null
+        SpotifyWebPlayer.onConnectState = null
+        SpotifyWebPlayer.onConnectInactive = null
         webPlayer?.release()
         webPlayer = null
         mediaSession?.release()
