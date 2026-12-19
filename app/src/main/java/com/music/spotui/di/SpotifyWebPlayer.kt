@@ -78,6 +78,9 @@ object SpotifyWebPlayer {
     )
     /** Called (main thread) when this phone (the web player device) is the active Connect device. */
     @Volatile var onConnectState: ((trackId: String, playing: Boolean, positionMs: Long, meta: ConnectTrackMeta?) -> Unit)? = null
+    /** Called (main thread) on every poll while this phone is the active Connect device,
+     *  so native playback can stay in step with the remote position. */
+    @Volatile var onConnectPosition: ((trackId: String, positionMs: Long) -> Unit)? = null
     /** Called when another device takes the active Connect session away from this phone. */
     @Volatile var onConnectInactive: (() -> Unit)? = null
     @Volatile private var lastConnectTrack = ""
@@ -88,6 +91,11 @@ object SpotifyWebPlayer {
     // After we drive play/pause in the web player, its UI/Connect state can lag a
     // moment before reporting the change; ignore that echo.
     @Volatile private var remoteSuppressUntil = 0L
+
+    /** Ignore remote state briefly after we applied a remote change ourselves. */
+    fun suppressEcho(ms: Long = 2_000L) {
+        remoteSuppressUntil = System.currentTimeMillis() + ms
+    }
 
     /**
      * Native playback changed. Only sync play/pause when the track is already the
@@ -148,6 +156,10 @@ object SpotifyWebPlayer {
                                     )
                                     Log.d(TAG, "connect remote: track=$trackId playing=$playingNow pos=${positionMs}ms title=${meta.title}")
                                     onConnectState?.invoke(trackId, playingNow, positionMs, meta)
+                                } else if (trackId == lastConnectTrack &&
+                                    System.currentTimeMillis() >= remoteSuppressUntil
+                                ) {
+                                    onConnectPosition?.invoke(trackId, positionMs)
                                 }
                             } else if (wasConnectActive) {
                                 wasConnectActive = false
@@ -692,12 +704,13 @@ object SpotifyWebPlayer {
             for(var i=0;i<p.length;i++){ var n=parseInt(p[i],10); if(isNaN(n)) return -1; s=s*60+n; }
             return s; }
           var bridge = ${bridge};
-          var active = '0', ctrack = '', cplaying = false, cpos = -1, cdur = -1;
+          var active = '0', ctrack = '', cplaying = false, cpos = -1, cdur = -1, cfresh = false;
           try {
             if (bridge && window.__spotuiRefreshCluster) window.__spotuiRefreshCluster();
             var c = bridge ? window.__cluster : null;
             if (c && window.__devId && c.active_device_id === window.__devId) {
               active = '1';
+              cfresh = (Date.now() - (window.__clusterTs || 0)) < 8000;
               var ps = c.player_state || {};
               var uri = (ps.track && ps.track.uri) || '';
               var mm = uri.match(/^spotify:track:([A-Za-z0-9]{22})$/);
@@ -827,14 +840,22 @@ object SpotifyWebPlayer {
           var dpos = t2s(pe && pe.textContent);
           var ddur = t2s(de && de.textContent);
           var trackId = ctrack || tid();
+          var domPlaying = !!(pp && (pp.getAttribute('aria-label') || '').toLowerCase().indexOf('pause') > -1);
           var playing = false;
-          if (active === '1') {
+          if (active === '1' && cfresh) {
             playing = cplaying;
-          } else {
-            playing = !!(pp && (pp.getAttribute('aria-label') || '').toLowerCase().indexOf('pause') > -1);
+          } else if (pp) {
+            // Cluster missing/stale: trust the web player's own transport button.
+            playing = domPlaying;
+          } else if (active === '1') {
+            playing = cplaying;
           }
           var pos = dpos;
-          if (active === '1' && (pos < 0 || cpos > pos + 4)) pos = cpos;
+          if (active === '1' && cfresh) {
+            if (cpos >= 0 && (pos < 0 || Math.abs(cpos - pos) >= 1.5)) pos = cpos;
+          } else if (pos < 0 && cpos >= 0) {
+            pos = cpos;
+          }
           var dur = ddur;
           if (dur < 0 && cdur > 0) dur = cdur;
           var mo = metaObj();

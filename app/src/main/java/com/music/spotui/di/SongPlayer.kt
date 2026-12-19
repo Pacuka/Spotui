@@ -221,7 +221,7 @@ object SongPlayer {
         qualityCache.remove(song)
     }
 
-    fun playSong(song: String, context: Context) {
+    fun playSong(song: String, context: Context, autoPlay: Boolean = true) {
         val appContext = context.applicationContext
         appCtx = appContext
         currentRequest = song
@@ -273,7 +273,7 @@ object SongPlayer {
         scope.launch {
             try {
                 if (wantsQuickStart(song, appContext)) {
-                    quickStartThenUpgrade(song, appContext)
+                    quickStartThenUpgrade(song, appContext, autoPlay)
                     return@launch
                 }
                 val streamUrl = resolveStreamUrl(song, appContext, forPlayback = true) ?: run {
@@ -291,7 +291,7 @@ object SongPlayer {
                 }
                 // A newer tap superseded this one while we were resolving — drop it.
                 if (currentRequest != song) return@launch
-                startStream(song, streamUrl, appContext)
+                startStream(song, streamUrl, appContext, autoPlay = autoPlay)
             } catch (e: Exception) {
                 Log.e(TAG, "playSong failed for query: $song", e)
             }
@@ -301,6 +301,7 @@ object SongPlayer {
     private suspend fun startStream(
         song: String, streamUrl: String, appContext: Context,
         mimeType: String? = streamMimeType(streamUrl), lookahead: Boolean = true,
+        autoPlay: Boolean = true,
     ) {
         withContext(Dispatchers.Main) {
             if (currentRequest != song) return@withContext
@@ -312,11 +313,11 @@ object SongPlayer {
                 player!!.seekTo(restorePositionMs)
             }
             restoreQuery = null
-            player!!.playWhenReady = true
+            player!!.playWhenReady = autoPlay
         }
         // Keep the Spotify Connect "device" (hidden web player) on the same track so
         // other Spotify apps show what this phone plays and can take over later.
-        mirrorConnect(playing = true)
+        mirrorConnect(playing = autoPlay)
         startPositionWatch()
         // A replay (stream cached, so no quick start) upgrades too; quick start calls it itself.
         if (lookahead) upgradeToFlac(song, appContext)
@@ -457,14 +458,14 @@ object SongPlayer {
     private fun isLosslessSource(song: String): Boolean =
         sourceCache[song]?.startsWith("Lossless") == true || qualityCache[song] == "FLAC"
 
-    private suspend fun quickStartThenUpgrade(song: String, ctx: Context) {
+    private suspend fun quickStartThenUpgrade(song: String, ctx: Context, autoPlay: Boolean = true) {
         // The usual chain first (Soulseek cache, Deezer, YouTube): plays within seconds.
         val fast = resolveStreamUrl(song, ctx)
         if (currentRequest != song) return
         if (fast != null) {
             currentSource = sourceCache[song] ?: currentSource
             currentQuality = qualityCache[song].orEmpty()
-            startStream(song, fast, ctx, streamMimeType(fast, sourceCache[song].orEmpty()), lookahead = false)
+            startStream(song, fast, ctx, streamMimeType(fast, sourceCache[song].orEmpty()), lookahead = false, autoPlay = autoPlay)
             upgradeToFlac(song, ctx) // no-op (just the look-ahead) when already lossless
             return
         }
@@ -472,7 +473,7 @@ object SongPlayer {
         val better = withContext(Dispatchers.IO) { losslessFetch(song, ctx) }
         soulseekLookahead(ctx)
         if (currentRequest != song) return
-        if (better != null) startStream(song, better, ctx, streamMimeType(better, sourceCache[song].orEmpty()), lookahead = false)
+        if (better != null) startStream(song, better, ctx, streamMimeType(better, sourceCache[song].orEmpty()), lookahead = false, autoPlay = autoPlay)
         else streamFailed(song, ctx)
     }
 
@@ -1670,6 +1671,12 @@ object SongPlayer {
         if (webPlaybackActive()) { SpotifyWebPlayer.seekTo(position); return }
         player?.seekTo(position)
         if (SpotifyWebPlayer.connectBridgeEnabled) runCatching { SpotifyWebPlayer.seekTo(position) }
+    }
+
+    /** Seek only the local player (used to follow a remote Connect device's position). */
+    fun seekLocal(position: Long) {
+        if (isCrossfading) return
+        player?.seekTo(position.coerceAtLeast(0L))
     }
 
     /** The Spotify id of the track currently requested (null for local/unknown). */
